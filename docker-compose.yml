@@ -1,0 +1,113 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: alfa-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+      - ./ollama-modelfile:/ollama-modelfile:ro  # для кастомных моделей
+    environment:
+      - OLLAMA_KEEP_ALIVE=24h
+      - OLLAMA_HOST=0.0.0.0
+      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_MAX_LOADED_MODELS=1
+    command: serve
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - alfa-network
+
+  init-ollama:
+    image: curlimages/curl:latest
+    container_name: alfa-init-ollama
+    depends_on:
+      ollama:
+        condition: service_healthy
+    networks:
+      - alfa-network
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        echo "Ожидание готовности Ollama..."
+        sleep 10
+        echo "Проверка доступности Ollama..."
+        until curl -f http://ollama:11434/api/tags > /dev/null 2>&1; do
+          echo "Ожидание запуска Ollama..."
+          sleep 2
+        done
+        echo "Ollama готов!"
+        echo ""
+        echo "Загрузка модели akdengi/saiga-llama3-8b:latest..."
+        curl -X POST http://ollama:11434/api/pull -H "Content-Type: application/json" -d '{"name":"akdengi/saiga-llama3-8b:latest"}' || echo "Ошибка загрузки первой модели"
+        echo ""
+        echo "Загрузка модели llama3.2-vision:11b..."
+        curl -X POST http://ollama:11434/api/pull -H "Content-Type: application/json" -d '{"name":"llama3.2-vision:11b"}' || echo "Ошибка загрузки второй модели"
+        echo ""
+        echo "Проверка загруженных моделей..."
+        curl -s http://ollama:11434/api/tags | grep -q "saiga-llama3-8b" && echo "✓ Модель akdengi/saiga-llama3-8b:latest загружена" || echo "✗ Модель akdengi/saiga-llama3-8b:latest не найдена"
+        curl -s http://ollama:11434/api/tags | grep -q "llama3.2-vision" && echo "✓ Модель llama3.2-vision:11b загружена" || echo "✗ Модель llama3.2-vision:11b не найдена"
+        echo ""
+        echo "Инициализация завершена!"
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: alfa-backend
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - GIN_MODE=release
+      - DB_DIR=/app/database
+      - UPLOADS_DIR=/app/uploads
+      - CORS_ORIGINS=http://localhost:3000,http://84.201.151.248:3000
+      # Используем имя сервиса ollama вместо localhost
+      - OLLAMA_URL=http://ollama:11434/api/chat
+      # Если модель akdengi/saiga-llama3-8b:latest не загружается из-за нехватки памяти,
+      # можно использовать более легкую модель, например: llama3.2:3b или qwen2.5:3b
+      - OLLAMA_TEXT_MODEL=akdengi/saiga-llama3-8b:latest
+      - OLLAMA_IMAGE_MODEL=llama3.2-vision:11b
+    volumes:
+      - ./database:/app/database
+      - ./uploads:/app/uploads
+    depends_on:
+      ollama:
+        condition: service_healthy
+      init-ollama:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - alfa-network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: alfa-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      # Для фронтенда используем localhost, т.к. он доступен из браузера
+      - NEXT_PUBLIC_API_URL=http://localhost:8080/api
+    depends_on:
+      - backend
+    restart: unless-stopped
+    networks:
+      - alfa-network
+
+networks:
+  alfa-network:
+    driver: bridge
+
+volumes:
+  ollama_data:
+    driver: local

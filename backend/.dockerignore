@@ -1,0 +1,7 @@
+*.exe
+*.test
+*.log
+.DS_Store
+uploads
+database
+
